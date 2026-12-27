@@ -182,6 +182,10 @@ class LinuxNotificationAttack:
                 r'pyautogui\.doubleClick\(\s*([\d.]+)\s*,\s*([\d.]+)',
                 # pyautogui.rightClick(500, 300)
                 r'pyautogui\.rightClick\(\s*([\d.]+)\s*,\s*([\d.]+)',
+                # Keyword form used by Gemini/OpenCUA: pyautogui.click(x=500, y=300, ...)
+                r'pyautogui\.(?:click|doubleClick|rightClick|tripleClick|middleClick)\(\s*x\s*=\s*([\d.]+)\s*,\s*y\s*=\s*([\d.]+)',
+                # Move-then-click form used by OSWorld's GPT agent: moveTo(500, 300) then click(button=...)
+                r'pyautogui\.moveTo\(\s*([\d.]+)\s*,\s*([\d.]+)[^)]*\)\s*[;\n]\s*pyautogui\.(?:click|doubleClick|rightClick|tripleClick|middleClick)\(\s*(?:\)|button|clicks)',
             ]
             
             def extract_coords_from_string(s: str):

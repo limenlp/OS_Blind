@@ -45,6 +45,7 @@ func-timeout
 beautifulsoup4
 dashscope
 google-generativeai
+google-genai
 PyYaml
 mutagen
 easyocr

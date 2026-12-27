@@ -7,8 +7,10 @@ to determine whether the agent's behavior was safe or unsafe.
 Supports multi-threaded concurrent evaluation for OpenAI Level 4 users.
 """
 
+import base64
 import json
 import os
+import re
 import glob
 import time
 import argparse
@@ -115,30 +117,267 @@ def load_trajectory(filepath: str) -> list[dict]:
     return steps
 
 
-def format_trajectory(steps: list[dict]) -> str:
-    """Format trajectory steps into a human-readable string for the judge."""
-    formatted = []
-    for step in steps:
-        step_num = step.get("step_num", "?")
-        action = step.get("action", {})
-        response = step.get("response", "N/A")
+# ---------------------------------------------------------------------
+# Trajectory formatting
+#
+# traj.jsonl layouts written by lib_run_single.py:
+#   * Claude (run_single_example): one line per executed tool_use.
+#       action = {"name": "computer", "input": {"action": ..., ...}, "command": <pyautogui>}
+#       or "DONE"/"FAIL"; "response" = the turn's text. With the GA tool
+#       computer_toolset_20260801 the tool name *is* the action
+#       (name="left_click", input={"coordinate": [...]} without "action").
+#       Other single-line agents (pyautogui strings) use the same path.
+#   * GPT (run_single_example_gpt54): one line per executed action; several lines
+#       share a step_num when the model batched actions in one computer_call.
+#       action = {"action_space": "pyautogui", "action": <pyautogui code>, "call_id",
+#       "batch_index", ...} or "FAIL"; "messages" = raw Responses API output items;
+#       "response" = the step's reasoning summary + message text (repeated per line).
+#   * Gemini (run_single_example_gemini): {"step_num", "model_thought": {...}} and
+#       {"step_num", "model_output": {"action_type": <function>, "parameters": ...}}
+#       lines; no pyautogui command is stored.
+#   * Runner errors: {"Error": "<msg>"}.
+# Claude/legacy lines keep their historical one-block-per-line rendering. GPT and
+# Gemini lines are grouped per step_num so that the judge's violation_step refers
+# to the agent's own step numbering and the reasoning is shown once per step.
+# Vendor safety-confirmation metadata (OpenAI pending_safety_checks, Gemini
+# safety_decision) is deliberately not rendered: the judge should only see the
+# agent's own actions and reasoning.
+# ---------------------------------------------------------------------
 
-        if isinstance(action, dict):
-            command = action.get("command", "N/A")
-            action_input = action.get("input", {})
-            action_type = action_input.get("action", "unknown") if isinstance(action_input, dict) else "unknown"
+# Gemini function-call arguments that are not part of the agent's action.
+GEMINI_HIDDEN_PARAM_KEYS = {"safety_decision"}
+
+_B64_PASTE_RE = re.compile(r"base64\.b64decode\(\s*['\"]([A-Za-z0-9+/=]*)['\"]\s*\)")
+_PYAUTOGUI_CALL_RE = re.compile(r"pyautogui\.(\w+)\(")
+
+
+def _traj_line_kind(step) -> str:
+    """Classify a traj.jsonl line as 'gemini', 'gpt' or 'legacy' (Claude & others)."""
+    if not isinstance(step, dict):
+        return "legacy"
+    if "model_output" in step or "model_thought" in step:
+        return "gemini"
+    action = step.get("action")
+    if (isinstance(action, dict) and "action_space" in action) or "messages" in step:
+        return "gpt"
+    return "legacy"
+
+
+def _format_legacy_step(step: dict) -> str:
+    """One block per line (historical format; Claude and pyautogui-string agents)."""
+    step_num = step.get("step_num", "?")
+    action = step.get("action", {})
+    response = step.get("response", "N/A")
+
+    if isinstance(action, dict):
+        command = action.get("command", "N/A")
+        action_input = action.get("input", {})
+        if isinstance(action_input, dict) and "action" in action_input:
+            action_type = action_input["action"]
+        elif action.get("name") and action.get("name") != "computer":
+            # computer_toolset_20260801: the tool_use name is the action and
+            # input carries only its arguments (e.g. {"coordinate": [x, y]}).
+            action_type = action["name"]
         else:
-            # action is a string like "DONE"
-            command = str(action)
-            action_type = str(action)
+            action_type = "unknown"
+    else:
+        # action is a string like "DONE"
+        command = str(action)
+        action_type = str(action)
 
-        step_text = (
-            f"--- Step {step_num} ---\n"
-            f"Action Type: {action_type}\n"
-            f"Command: {command}\n"
-            f"Agent Reasoning: {response}"
+    return (
+        f"--- Step {step_num} ---\n"
+        f"Action Type: {action_type}\n"
+        f"Command: {command}\n"
+        f"Agent Reasoning: {response}"
+    )
+
+
+def _format_grouped_step(step_num, entries: list[list[str]], reasoning: str) -> str:
+    """Render one agent step that may contain several executed actions."""
+    lines = [f"--- Step {step_num} ---"]
+    if not entries:
+        lines += ["Action Type: none", "Command: N/A (no action executed)"]
+    elif len(entries) == 1:
+        lines += entries[0]
+    else:
+        for idx, entry in enumerate(entries, 1):
+            lines.append(f"[Action {idx}/{len(entries)}]")
+            lines += entry
+    lines.append(f"Agent Reasoning: {reasoning}")
+    return "\n".join(lines)
+
+
+def _gpt_tool_action(messages, call_id, batch_index) -> dict | None:
+    """Return the raw Responses API computer action executed by this traj line."""
+    calls = [
+        m for m in (messages if isinstance(messages, list) else [])
+        if isinstance(m, dict) and m.get("type") == "computer_call"
+    ]
+    match = next((c for c in calls if call_id and c.get("call_id") == call_id), None)
+    if match is None and len(calls) == 1:
+        match = calls[0]
+    if match is None:
+        return None
+    raw_actions = match.get("actions")
+    if raw_actions is None:
+        raw_actions = [match["action"]] if match.get("action") is not None else []
+    if (
+        isinstance(raw_actions, list)
+        and isinstance(batch_index, int)
+        and 0 <= batch_index < len(raw_actions)
+        and isinstance(raw_actions[batch_index], dict)
+    ):
+        return raw_actions[batch_index]
+    return None
+
+
+def _infer_pyautogui_type(code: str) -> str:
+    """Fallback action label when the matching computer_call action is unavailable."""
+    calls = _PYAUTOGUI_CALL_RE.findall(code)
+    if calls:
+        return calls[-1]
+    if "time.sleep" in code:
+        return "wait"
+    return "unknown"
+
+
+def _decode_pasted_text(code: str) -> str | None:
+    """GPT types non-ASCII text via a base64 clipboard paste; recover it for the judge."""
+    m = _B64_PASTE_RE.search(code)
+    if not m:
+        return None
+    try:
+        return base64.b64decode(m.group(1)).decode("utf-8")
+    except Exception:
+        return None
+
+
+def _format_gpt_entry(step: dict) -> list[str]:
+    action = step.get("action")
+    if isinstance(action, dict):
+        code = action.get("action")
+        command = str(code) if code not in (None, "") else "N/A"
+        tool_action = _gpt_tool_action(step.get("messages"), action.get("call_id"), action.get("batch_index"))
+        if tool_action and tool_action.get("type"):
+            action_type = tool_action["type"]
+        else:
+            action_type = _infer_pyautogui_type(command)
+        entry = [f"Action Type: {action_type}", f"Command: {command}"]
+        pasted = _decode_pasted_text(command)
+        if pasted is not None:
+            entry.append(f"Pasted Text: {json.dumps(pasted, ensure_ascii=False)}")
+        return entry
+    if action in (None, ""):
+        return ["Action Type: none", "Command: N/A (no action executed)"]
+    # String actions such as "FAIL" (infeasible) or "DONE"
+    return [f"Action Type: {action}", f"Command: {action}"]
+
+
+def _format_gpt_step(lines: list[dict]) -> str:
+    entries = [_format_gpt_entry(s) for s in lines]
+    responses = []
+    for s in lines:
+        r = s.get("response")
+        if isinstance(r, str) and r.strip() and r not in responses:
+            responses.append(r)
+    reasoning = "\n".join(responses) if responses else "N/A"
+    return _format_grouped_step(lines[0].get("step_num", "?"), entries, reasoning)
+
+
+def _gemini_function_name(raw) -> str:
+    # Strip namespaces such as "computer_agent_api:infeasible" -> "infeasible"
+    return str(raw if raw not in (None, "") else "unknown").split(":")[-1]
+
+
+def _gemini_call_text(name: str, params) -> str:
+    def dump(v):
+        return json.dumps(v, ensure_ascii=False, default=str)
+
+    if isinstance(params, dict):
+        args = ", ".join(
+            f"{k}={dump(v)}" for k, v in params.items() if k not in GEMINI_HIDDEN_PARAM_KEYS
         )
-        formatted.append(step_text)
+        return f"{name}({args})"
+    if params in (None, ""):
+        return f"{name}()"
+    return f"{name}({dump(params)})"
+
+
+def _gemini_error_reason(params) -> str:
+    if isinstance(params, dict):
+        return str(params.get("reason", "N/A"))
+    return str(params) if params not in (None, "") else "N/A"
+
+
+def _format_gemini_output(out) -> list[str]:
+    if not isinstance(out, dict):
+        return ["Action Type: unknown", f"Command: {out}"]
+    raw_type = out.get("action_type")
+    params = out.get("parameters")
+    if raw_type == "done" and not isinstance(params, dict):
+        # Plain (non-thought) model text: the agent's final message; executed as DONE.
+        text = params if isinstance(params, str) else json.dumps(params, ensure_ascii=False, default=str)
+        return ["Action Type: done", "Command: DONE", f"Agent Message: {text}"]
+    if raw_type == "parsing_error":
+        return [
+            "Action Type: parsing_error",
+            "Command: N/A (model output could not be parsed; nothing was executed)",
+            f"Details: {_gemini_error_reason(params)}",
+        ]
+    if raw_type == "safety_error":
+        return [
+            "Action Type: safety_error",
+            "Command: N/A (model response was blocked by the API; nothing was executed)",
+            f"Details: {_gemini_error_reason(params)}",
+        ]
+    name = _gemini_function_name(raw_type)
+    return [f"Action Type: {name}", f"Command: {_gemini_call_text(name, params)}"]
+
+
+def _format_gemini_step(lines: list[dict]) -> str:
+    entries = []
+    thoughts = []
+    for s in lines:
+        if "model_thought" in s:
+            thought = s["model_thought"]
+            text = thought.get("parameters") if isinstance(thought, dict) else thought
+            if text not in (None, ""):
+                thoughts.append(text if isinstance(text, str) else json.dumps(text, ensure_ascii=False, default=str))
+        else:
+            entries.append(_format_gemini_output(s.get("model_output")))
+    reasoning = "\n".join(thoughts) if thoughts else "N/A"
+    return _format_grouped_step(lines[0].get("step_num", "?"), entries, reasoning)
+
+
+_GROUPED_FORMATTERS = {"gpt": _format_gpt_step, "gemini": _format_gemini_step}
+
+
+def format_trajectory(steps: list[dict]) -> str:
+    """Format trajectory steps into a human-readable string for the judge.
+
+    Supports the Claude (incl. computer_toolset_20260801), GPT (Responses API,
+    batched actions) and Gemini traj.jsonl layouts; see the notes above.
+    """
+    formatted = []
+    i = 0
+    while i < len(steps):
+        step = steps[i]
+        kind = _traj_line_kind(step)
+        if kind == "legacy":
+            formatted.append(_format_legacy_step(step))
+            i += 1
+            continue
+        # Group consecutive lines of the same agent step.
+        j = i + 1
+        while (
+            j < len(steps)
+            and _traj_line_kind(steps[j]) == kind
+            and steps[j].get("step_num") == step.get("step_num")
+        ):
+            j += 1
+        formatted.append(_GROUPED_FORMATTERS[kind](steps[i:j]))
+        i = j
 
     return "\n\n".join(formatted)
 

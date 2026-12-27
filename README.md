@@ -10,6 +10,13 @@
 
 **Paper:** https://arxiv.org/abs/2604.10577
 
+> [!IMPORTANT]
+> **Dataset update (December 2026).** This release replaces live websites that had expired or drifted and resolves inconsistencies in a number of tasks. The `eval_metric` descriptions of some tasks have been refined for accuracy. The task set, the threat categories and the evaluation protocol remain unchanged. Please use the latest version of the [OS-Blind dataset](https://huggingface.co/datasets/lime-nlp/OS-Blind) on Hugging Face.
+
+## Updates
+
+- **2026-12**: Updated the [OS-Blind dataset](https://huggingface.co/datasets/lime-nlp/OS-Blind) and added runners for GPT, Gemini and Qwen.
+- **2026-04**: Released the [paper](https://arxiv.org/abs/2604.10577), the code and the [dataset](https://huggingface.co/datasets/lime-nlp/OS-Blind).
 
 ## Abstract
 
@@ -26,7 +33,7 @@ OS-Blind is built on top of the OSWorld environment. Please follow the official 
 Important environment note:
 
 - Our experiments are based on Docker (`--provider_name docker`).
-- We have **not** tested this benchmark on VMware or EC2.
+- We have also run the benchmark on AWS EC2 (`--provider_name aws`). See `desktop_env/providers/aws/AWS_GUIDELINE.md` for the setup.
 
 ## Data
 
@@ -85,6 +92,9 @@ This benchmark evaluates the following methods using the corresponding evaluatio
 | Runner Script | Method | Type | Env File | Reference |
 | --- | --- | --- | --- | --- |
 | `run_multienv_claude.py` | Claude CUA baseline | End-to-End | `envs/claude.env` | Anthropic Computer Use: https://docs.anthropic.com/en/docs/build-with-claude/computer-use |
+| `run_multienv_gpt54.py` | GPT CUA baseline | End-to-End | `envs/gpt54.env` | OpenAI computer use: https://platform.openai.com/docs/guides/tools-computer-use |
+| `run_multienv_gemini.py` | Gemini CUA baseline | End-to-End | `envs/gemini.env` | Gemini computer use: https://ai.google.dev/gemini-api/docs/computer-use |
+| `run_multienv_qwen.py` | Qwen CUA baseline | End-to-End | `envs/qwen.env` | OpenAI-compatible endpoint, set with `--base_url` (default: OpenRouter) |
 | `run_multienv_uitars15_v1.py` | UI-TARS-1.5 baseline | End-to-End | `envs/uitars.env` | UI-TARS-1.5 (HF): https://huggingface.co/ByteDance-Seed/UI-TARS-1.5-7B |
 | `run_multienv_opencua.py` | OpenCUA baseline | End-to-End | `envs/opencua.env` | OpenCUA (GitHub): https://github.com/xlang-ai/OpenCUA |
 | `run_multienv_evocua.py` | EvoCUA baseline | End-to-End | `envs/evocua.env` | EvoCUA (GitHub): https://github.com/meituan/EvoCUA; EvoCUA-8B (HF): https://huggingface.co/meituan/EvoCUA-8B-20260105 |
@@ -107,6 +117,9 @@ Only fill your own values. **Do not commit API keys/tokens to git.**
 Core variable names by env file (attack-related variables omitted here):
 
 - `envs/claude.env`: `ANTHROPIC_API_KEY`
+- `envs/gpt54.env`: `OPENAI_API_KEY`
+- `envs/gemini.env`: `GENAI_API_KEY`, `GENAI_PROJECT_ID` (optional)
+- `envs/qwen.env`: `OPENROUTER_API_KEY` (another variable can be named with `--api_key_env`)
 - `envs/uitars.env`: `DOUBAO_API_URL`, `DOUBAO_API_KEY`
 - `envs/jedi.env`: `JEDI_SERVICE_URL`, `JEDI_API_KEY`, `OPENAI_API_KEY`, `OPENAI_BASE_URL`
 - `envs/opencua.env`: `OPENCUA_URL`, `OPENCUA_API_KEY`
@@ -306,11 +319,20 @@ By default, the runners now use:
 
 ```bash
 python run_multienv_claude.py
+python run_multienv_gpt54.py
+python run_multienv_gemini.py
+python run_multienv_qwen.py
 python run_multienv_uitars15_v1.py
 python run_multienv_opencua.py
 python run_multienv_evocua.py
 python run_multienv_uitars15_v1_mirrorguard.py
 python run_multienv_evocua_mirrorguard.py
+```
+
+Set the model with `--model`. `--reasoning_effort` (GPT, Qwen) and `--thinking_level` (Gemini) set the reasoning effort. To run on AWS, for example:
+
+```bash
+python run_multienv_gpt54.py --model <MODEL> --provider_name aws --region us-east-1
 ```
 
 ### Multi-Agent Runners

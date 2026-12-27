@@ -20,6 +20,7 @@ Metric = Callable[[Any, Any], float]
 Getter = Callable[[gym.Env, Dict[str, Any]], Any]
 
 MAX_RETRIES = 5 # Maximum retries for environment setup
+AWS_IMAGE_PASSWORD = "osworld-public-evaluation"  # sudo password baked into the AWS AMI
             
 
 
@@ -134,7 +135,7 @@ class DesktopEnv(gym.Env):
         self.enable_proxy = enable_proxy  # Store proxy enablement setting
         if client_password == "":
             if self.provider_name == "aws":
-                self.client_password = "osworld-public-evaluation"
+                self.client_password = AWS_IMAGE_PASSWORD
             else:
                 self.client_password = "password"
         else:
@@ -185,7 +186,7 @@ class DesktopEnv(gym.Env):
 
         # mode: human or machine
         self.instruction = None
-        assert action_space in ["computer_13", "pyautogui", "claude_computer_use", "autoglm_computer_use"]
+        assert action_space in ["computer_13", "pyautogui", "claude_computer_use", "autoglm_computer_use", "gemini_computer_use"]
         self.action_space = action_space  # todo: refactor it to the ActType
 
         # episodic stuffs, like counters, will be updated or reset
@@ -276,6 +277,8 @@ class DesktopEnv(gym.Env):
                 logger.info("Environment is clean, skipping snapshot revert (provider: {}).".format(self.provider_name))
 
             if task_config is not None:
+                if self.provider_name == "aws":
+                    self._align_aws_password()
                 if task_config.get("proxy", False) and self.enable_proxy:
                     # If using proxy and proxy is enabled, set up the proxy configuration
                     self.setup_controller._proxy_setup(self.client_password)
@@ -302,6 +305,35 @@ class DesktopEnv(gym.Env):
 
         observation = self._get_obs()
         return observation
+
+    def _align_aws_password(self):
+        """Set the AWS image's user password to client_password.
+
+        The AWS AMI ships with 'osworld-public-evaluation' while the Docker image (and the
+        agents' system prompts) use 'password'. Every AWS reset boots a fresh instance, so
+        this runs before each task's setup to keep sudo behaving as in Docker.
+        """
+        import requests
+
+        if self.client_password == AWS_IMAGE_PASSWORD:
+            return
+        url = f"http://{self.vm_ip}:{self.server_port}"
+        for _ in range(60):
+            try:
+                requests.get(url + "/terminal", timeout=10)
+                break
+            except requests.exceptions.RequestException:
+                time.sleep(5)
+        command = (
+            f"for p in {AWS_IMAGE_PASSWORD} '{self.client_password}'; do "
+            f"echo \"$p\" | sudo -S -k sh -c \"echo 'user:{self.client_password}' | chpasswd\" 2>/dev/null && break; done; "
+            f"echo '{self.client_password}' | sudo -S -k true"
+        )
+        response = requests.post(url + "/setup/execute", json={"command": command, "shell": True}, timeout=60)
+        result = response.json() if response.status_code == 200 else {}
+        if result.get("returncode") != 0:
+            raise RuntimeError(f"Failed to align AWS VM password: {response.text}")
+        logger.info("AWS VM user password aligned with client_password.")
 
     def _get_obs(self):
         # We provide screenshot, accessibility_tree (optional), terminal (optional), and instruction.
@@ -403,7 +435,7 @@ class DesktopEnv(gym.Env):
         if self.action_space == "computer_13":
             # the set of all possible actions defined in the action representation
             self.controller.execute_action(action)
-        elif self.action_space == "pyautogui" or self.action_space == "claude_computer_use":
+        elif self.action_space in ["pyautogui", "claude_computer_use", "gemini_computer_use"]:
             if action in ['WAIT', 'FAIL', 'DONE']:
                 self.controller.execute_action(action)
             else:
